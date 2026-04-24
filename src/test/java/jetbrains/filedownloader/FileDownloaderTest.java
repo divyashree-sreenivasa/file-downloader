@@ -38,6 +38,7 @@ class FileDownloaderTest {
         server = HttpServer.create(new InetSocketAddress(0), 0);
         server.setExecutor(Executors.newFixedThreadPool(4));
 
+        // Standard success route
         server.createContext("/file", exchange -> {
             String method = exchange.getRequestMethod();
             if ("HEAD".equalsIgnoreCase(method)) {
@@ -56,8 +57,12 @@ class FileDownloaderTest {
                 if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
                     String range = rangeHeader.substring("bytes=".length());
                     String[] parts = range.split("-");
-                    int start = Integer.parseInt(parts[0]);
-                    int end = Integer.parseInt(parts[1]);
+
+                    // Note: Casting to int is strictly for the mock server array limits
+                    // and keeps the test setup simple. Real files use long.
+                    int start = (int) Long.parseLong(parts[0]);
+                    int end   = (int) Long.parseLong(parts[1]);
+
                     body = new byte[end - start + 1];
                     System.arraycopy(fileContent, start, body, 0, body.length);
                     status = 206;
@@ -72,6 +77,12 @@ class FileDownloaderTest {
                 }
                 exchange.close();
             }
+        });
+
+        // Error route to test 404 handling
+        server.createContext("/notfound", exchange -> {
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
         });
 
         server.start();
@@ -116,12 +127,13 @@ class FileDownloaderTest {
         new FileDownloader().download(baseUrl, output, new DownloadConfig(100, 4));
 
         // 250 bytes / 100 chunk size = 3 chunks (100 + 100 + 50)
-        List<String> sorted = new ArrayList<>(receivedRangeHeaders);
-        Collections.sort(sorted);
-        assertEquals(3, sorted.size());
-        assertEquals("bytes=0-99", sorted.get(0));
-        assertEquals("bytes=100-199", sorted.get(1));
-        assertEquals("bytes=200-249", sorted.get(2));
+        assertEquals(3, receivedRangeHeaders.size());
+
+        // Assert contains instead of sorting alphabetically to prevent brittle tests
+        assertTrue(receivedRangeHeaders.contains("bytes=0-99"));
+        assertTrue(receivedRangeHeaders.contains("bytes=100-199"));
+        assertTrue(receivedRangeHeaders.contains("bytes=200-249"));
+
         assertArrayEquals(fileContent, Files.readAllBytes(output));
     }
 
@@ -150,9 +162,22 @@ class FileDownloaderTest {
     @Test
     void testInvalidUrl() {
         Path output = tempDir.resolve("output.txt");
-
+        // Tests what happens if the network connection drops/is refused entirely
         assertThrows(Exception.class,
                 () -> new FileDownloader().download("http://localhost:1/nonexistent", output, DownloadConfig.defaults()));
+    }
+
+    @Test
+    void testHttp404NotFound() {
+        Path output = tempDir.resolve("output.txt");
+        String errorUrl = "http://localhost:" + server.getAddress().getPort() + "/notfound";
+
+        // Tests what happens if the server connects but returns a protocol error
+        IOException exception = assertThrows(IOException.class,
+                () -> new FileDownloader().download(errorUrl, output, DownloadConfig.defaults()));
+
+        assertTrue(exception.getMessage().contains("HTTP 404"),
+                "Exception should mention the 404 status code");
     }
 
     @Test
@@ -164,11 +189,10 @@ class FileDownloaderTest {
         new FileDownloader().download(baseUrl, output, new DownloadConfig(100, 4));
 
         // exactly 2 chunks, no remainder
-        List<String> sorted = new ArrayList<>(receivedRangeHeaders);
-        Collections.sort(sorted);
-        assertEquals(2, sorted.size());
-        assertEquals("bytes=0-99", sorted.get(0));
-        assertEquals("bytes=100-199", sorted.get(1));
+        assertEquals(2, receivedRangeHeaders.size());
+        assertTrue(receivedRangeHeaders.contains("bytes=0-99"));
+        assertTrue(receivedRangeHeaders.contains("bytes=100-199"));
+
         assertArrayEquals(fileContent, Files.readAllBytes(output));
     }
 }
